@@ -698,3 +698,96 @@ test('passes live URL query params to the live connector EventSource', async () 
   );
   expect(MockEventSource.instances[0]?.options).toEqual({ withCredentials: true });
 });
+
+test('reuses the native SSE stream across a same-tick unsubscribe + resubscribe', async () => {
+  const fetch = vi.fn(async () =>
+    jsonResponse({
+      results: [{ data: null, id: '1', ok: true }],
+      version: 1,
+    }),
+  );
+  const transport = createHTTPTransport<{ mutations: Record<never, never> }>({
+    eventSource: resetMockEventSource(),
+    fetch,
+    url: 'http://local/fate',
+  });
+
+  const dispose = transport.subscribeById?.('Post', '1', new Set(['id']), undefined, {
+    onData: vi.fn(),
+  });
+  const source = await openLiveStream();
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+
+  // Same-tick refcount dip 1 -> 0 -> 1: a write disposes the view and resubscribes.
+  dispose?.();
+  const reDispose = transport.subscribeById?.('Post', '1', new Set(['id']), undefined, {
+    onData: vi.fn(),
+  });
+
+  // Let the close debounce window elapse.
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  // The stream must be reused: no second EventSource, the live one stays open.
+  expect(MockEventSource.instances).toHaveLength(1);
+  expect(MockEventSource.instances[0]).toBe(source);
+  expect(source.closed).toBe(false);
+
+  reDispose?.();
+});
+
+test('replays the prior Last-Event-ID cursor when the native SSE stream is rebuilt', async () => {
+  const fetch = vi.fn(async () =>
+    jsonResponse({
+      results: [{ data: null, id: '1', ok: true }],
+      version: 1,
+    }),
+  );
+  const transport = createHTTPTransport<{ mutations: Record<never, never> }>({
+    eventSource: resetMockEventSource(),
+    fetch,
+    url: 'http://local/fate',
+  });
+
+  const dispose = transport.subscribeById?.('Post', '1', new Set(['id', 'title']), undefined, {
+    onData: vi.fn(),
+  });
+  const source = await openLiveStream();
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+
+  // Server delivers a frame; the client records its Last-Event-ID for this topic.
+  source.emit('next', {
+    data: JSON.stringify({
+      event: { data: { id: '1', title: 'One' }, select: ['id', 'title'], type: 'update' },
+      id: '1',
+      kind: 'next',
+    }),
+    lastEventId: '42',
+  } as MessageEvent);
+
+  // Genuine teardown: dispose, let the debounce fire, the stream closes.
+  dispose?.();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(source.closed).toBe(true);
+
+  // Reconnect to the same topic: a fresh EventSource is built with a new op id.
+  const reDispose = transport.subscribeById?.('Post', '1', new Set(['id', 'title']), undefined, {
+    onData: vi.fn(),
+  });
+  await vi.waitFor(() => expect(MockEventSource.instances).toHaveLength(2));
+  MockEventSource.instances[1]!.emit('open');
+
+  // The resubscribe control POST must carry the prior cursor so the server replays
+  // any frame published during the gap — the dropped frame is recovered, not lost.
+  // The latest 'subscribe' op across all control POSTs is the resubscribe; the very
+  // first subscribe carried no cursor.
+  const latestSubscribeOp = () =>
+    (fetch.mock.calls as unknown as Array<[string, RequestInit]>)
+      .map((call) => JSON.parse(String(call[1]?.body ?? '{}')))
+      .flatMap((parsed) => parsed.operations as Array<{ kind?: string; lastEventId?: string }>)
+      .filter((operation) => operation.kind === 'subscribe')
+      .at(-1);
+
+  await vi.waitFor(() => expect(latestSubscribeOp()?.lastEventId).toBe('42'));
+
+  reDispose?.();
+});

@@ -402,6 +402,17 @@ export function createHTTPTransport<
         }
       | undefined;
     let liveNextId = 0;
+    // Last-Event-ID cursor keyed by topic, not by op id: a write disposes the
+    // subscription and reopens with a fresh op id, so a per-op cursor would not
+    // survive the swap; a topic-keyed one does. Outlives a stream teardown/rebuild
+    // so the resubscribe re-sends it and the server replays any frame missed in the gap.
+    const liveCursorsByTopic = new Map<string, string>();
+    const liveOperationTopic = (
+      operation: FateLiveConnectionSubscribeOperation | FateLiveSubscribeOperation,
+    ): string =>
+      operation.kind === 'subscribeConnection'
+        ? liveConnectionTopic(operation.procedure, operation.args)
+        : liveEntityTopic(operation.type, operation.entityId);
     const getLiveClient = () => {
       if (!liveConnector) {
         throw new Error('fate(http): A live connector is required for topic subscriptions.');
@@ -440,8 +451,8 @@ export function createHTTPTransport<
         string,
         FateLiveConnectionSubscribeOperation | FateLiveSubscribeOperation
       >();
-      const lastEventIds = new Map<string, string>();
       let opened = false;
+      let pendingClose: ReturnType<typeof setTimeout> | undefined;
       let resolveOpen: (() => void) | undefined;
       let rejectOpen: ((error: Error | Event) => void) | undefined;
       const open = new Promise<void>((resolve, reject) => {
@@ -480,7 +491,7 @@ export function createHTTPTransport<
       >(
         operation: Operation,
       ): Operation => {
-        const lastEventId = lastEventIds.get(operation.id);
+        const lastEventId = liveCursorsByTopic.get(liveOperationTopic(operation));
         return lastEventId ? { ...operation, lastEventId } : operation;
       };
 
@@ -510,8 +521,9 @@ export function createHTTPTransport<
         }
 
         const lastEventId = (event as MessageEvent).lastEventId;
-        if (lastEventId) {
-          lastEventIds.set(message.id, lastEventId);
+        const operation = operations.get(message.id);
+        if (lastEventId && operation) {
+          liveCursorsByTopic.set(liveOperationTopic(operation), lastEventId);
         }
 
         if (message.kind === 'error') {
@@ -555,6 +567,10 @@ export function createHTTPTransport<
 
       nativeLiveClient = {
         add(operation) {
+          if (pendingClose !== undefined) {
+            clearTimeout(pendingClose);
+            pendingClose = undefined;
+          }
           operations.set(operation.id, operation);
           void open
             .then(() => control([withLastEventId(operation)]))
@@ -566,7 +582,6 @@ export function createHTTPTransport<
         },
         remove(id) {
           operations.delete(id);
-          lastEventIds.delete(id);
           void open
             .then(() =>
               control([
@@ -577,9 +592,18 @@ export function createHTTPTransport<
               ]),
             )
             .catch(reportError);
-          if (operations.size === 0) {
-            source.close();
-            nativeLiveClient = undefined;
+          // Debounce teardown: a write does remove(old)+add(new) within a tick,
+          // dipping refcount to 0 then back to 1. Closing eagerly would destroy the
+          // stream (and race a publish onto the dead connectionId); defer so a same-tick
+          // add cancels it and reuses the live EventSource + its connectionId.
+          if (operations.size === 0 && pendingClose === undefined) {
+            pendingClose = setTimeout(() => {
+              pendingClose = undefined;
+              if (operations.size === 0) {
+                source.close();
+                nativeLiveClient = undefined;
+              }
+            }, 0);
           }
         },
       };
